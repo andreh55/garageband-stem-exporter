@@ -1,20 +1,22 @@
--- v0.3: Detect Smart Controls drum switches (Kick, Snare, Toms, Hi-Hat, Cymbals, Percussion)
-on scanDrumCheckboxes()
-	set drumTargets to {"Kick On", "Snare On", "Toms On", "Hi-Hat On", "Cymbals On", "Percussion On"}
-	set foundDescs to {}
+-- v0.4: Verified AXPress and center-coordinate clicks to prevent track and drum piece layering
+on setCheckboxVerified(chkObj, targetInt)
 	tell application "System Events"
 		tell process "GarageBand"
-			set allElems to entire contents of window 1
-			repeat with elemIdx from 1 to (count of allElems)
-				set elemObj to item elemIdx of allElems
-				try
-					if ((role of elemObj) as string) is "AXCheckBox" then
-						set dVal to (description of elemObj) as string
-						if drumTargets contains dVal then set end of foundDescs to dVal
-					end if
-				end try
-			end repeat
+			try
+				if ((value of chkObj) as integer) = targetInt then return true
+				perform action "AXPress" of chkObj
+			end try
 		end tell
 	end tell
-	return foundDescs
-end scanDrumCheckboxes
+	delay 0.06
+	tell application "System Events"
+		tell process "GarageBand"
+			try
+				if ((value of chkObj) as integer) = targetInt then return true
+				set {xPos, yPos} to position of chkObj
+				set {wSize, hSize} to size of chkObj
+				click at {(xPos as integer) + ((wSize as integer) div 2), (yPos as integer) + ((hSize as integer) div 2)}
+			end try
+		end tell
+	end tell
+end setCheckboxVerified
