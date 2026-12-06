@@ -1,6 +1,70 @@
 import SwiftUI
 import AppKit
 import ApplicationServices
+import Carbon
+
+// MARK: - Carbon Global Hotkey Manager (Works from any app without Input Monitoring)
+
+private var globalCancelHandler: (() -> Void)?
+
+private let carbonHotKeyCallback: EventHandlerUPP = { _, _, _ in
+    DispatchQueue.main.async {
+        globalCancelHandler?()
+    }
+    return noErr
+}
+
+final class GlobalHotKeyManager {
+    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyRef1: EventHotKeyRef?
+    private var hotKeyRef2: EventHotKeyRef?
+
+    init(onTrigger: @escaping () -> Void) {
+        globalCancelHandler = onTrigger
+
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            carbonHotKeyCallback,
+            1,
+            &eventType,
+            nil,
+            &eventHandlerRef
+        )
+
+        // Shortcut 1: Control + Option + Command + .
+        let id1 = EventHotKeyID(signature: OSType(0x5354454D), id: 1)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_Period),
+            UInt32(controlKey | optionKey | cmdKey),
+            id1,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef1
+        )
+
+        // Shortcut 2: Control + Option + Esc
+        let id2 = EventHotKeyID(signature: OSType(0x5354454D), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_Escape),
+            UInt32(controlKey | optionKey),
+            id2,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef2
+        )
+    }
+
+    deinit {
+        if let ref = hotKeyRef1 { UnregisterEventHotKey(ref) }
+        if let ref = hotKeyRef2 { UnregisterEventHotKey(ref) }
+        if let handler = eventHandlerRef { RemoveEventHandler(handler) }
+        globalCancelHandler = nil
+    }
+}
 
 // MARK: - App Entry
 
@@ -23,14 +87,14 @@ struct StemStudioApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(vm: vm)
-                .frame(width: 420)
+                .frame(width: 430)
                 .fixedSize()
         }
         .windowResizability(.contentSize)
     }
 }
 
-// MARK: - Palette (Soft Blush & Lavender Studio Theme)
+// MARK: - Palette
 
 enum StudioPalette {
     static let bgTop = Color(red: 0.99, green: 0.95, blue: 0.97)
@@ -55,6 +119,7 @@ final class ExporterViewModel: ObservableObject {
     @Published var isExporting: Bool = false
     @Published var isCancelling: Bool = false
     @Published var isDetecting: Bool = false
+    @Published var isRecovering: Bool = false
     @Published var hasAccessibility: Bool = AXIsProcessTrusted()
 
     @Published var completedSteps: Int = 0
@@ -64,22 +129,22 @@ final class ExporterViewModel: ObservableObject {
     @Published var lastFinishedSummary: String?
 
     private var activeProcess: Process?
-    private var globalKeyMonitor: Any?
+    private var hotKeyManager: GlobalHotKeyManager?
     private var localKeyMonitor: Any?
     private let cancelFilePath = "/tmp/stem_studio_cancel.flag"
+    private let recoveryFilePath = "/tmp/stem_studio_recovery.txt"
 
     init() {
         setupShortcutMonitors()
     }
 
-    deinit {
-        if let g = globalKeyMonitor { NSEvent.removeMonitor(g) }
-        if let l = localKeyMonitor { NSEvent.removeMonitor(l) }
-    }
-
     var progressFraction: Double {
         guard totalSteps > 0 else { return 0 }
         return min(max(Double(completedSteps) / Double(totalSteps), 0), 1)
+    }
+
+    var isBusy: Bool {
+        isExporting || isDetecting || isRecovering
     }
 
     func refreshPermissions() {
@@ -128,7 +193,9 @@ final class ExporterViewModel: ObservableObject {
 
         runOsaScript(scriptPath: scriptPath, env: ["STEM_CLI_MODE": "detect"]) { [weak self] line in
             guard let self else { return }
-            if line.hasPrefix("DETECTED|"), let count = Int(line.replacingOccurrences(of: "DETECTED|", with: "").trimmingCharacters(in: .whitespacesAndNewlines)), count > 0 {
+            if line.hasPrefix("DETECTED|"),
+               let count = Int(line.replacingOccurrences(of: "DETECTED|", with: "").trimmingCharacters(in: .whitespacesAndNewlines)),
+               count > 0 {
                 self.trackCount = count
                 self.statusText = "Detected \(count) tracks"
             } else if line.hasPrefix("ERROR|") {
@@ -137,6 +204,41 @@ final class ExporterViewModel: ObservableObject {
             }
         } onExit: { [weak self] _ in
             self?.isDetecting = false
+        }
+    }
+
+    func runRecoveryMode() {
+        refreshPermissions()
+        guard hasAccessibility else {
+            errorMessage = "Enable Accessibility access for Stem Studio in System Settings first."
+            return
+        }
+        guard let scriptPath = bundledScriptPath() else {
+            errorMessage = "stem_exporter.applescript is missing from the app bundle."
+            return
+        }
+
+        isRecovering = true
+        errorMessage = nil
+        statusText = "Running Recovery Mode..."
+
+        let env: [String: String] = [
+            "STEM_CLI_MODE": "recover",
+            "STEM_RECOVERY_FILE": recoveryFilePath
+        ]
+
+        runOsaScript(scriptPath: scriptPath, env: env) { [weak self] line in
+            guard let self else { return }
+            if line.hasPrefix("RECOVERED|") {
+                self.statusText = "Recovered"
+                self.lastFinishedSummary = line.replacingOccurrences(of: "RECOVERED|", with: "")
+            } else if line.hasPrefix("ERROR|") {
+                self.errorMessage = line.replacingOccurrences(of: "ERROR|", with: "")
+            }
+        } onExit: { [weak self] _ in
+            guard let self else { return }
+            self.isRecovering = false
+            NSApplication.shared.activate(ignoringOtherApps: true)
         }
     }
 
@@ -169,7 +271,8 @@ final class ExporterViewModel: ObservableObject {
             "STEM_DEST_PATH": folder.path,
             "STEM_TRACK_COUNT": "\(trackCount)",
             "STEM_SPLIT_DRUMS": splitDrums ? "1" : "0",
-            "STEM_CANCEL_FILE": cancelFilePath
+            "STEM_CANCEL_FILE": cancelFilePath,
+            "STEM_RECOVERY_FILE": recoveryFilePath
         ]
 
         runOsaScript(scriptPath: scriptPath, env: env) { [weak self] line in
@@ -191,11 +294,12 @@ final class ExporterViewModel: ObservableObject {
                 NSApplication.shared.activate(ignoringOtherApps: true)
             } else if line.hasPrefix("CANCELLED|") {
                 let stems = line.replacingOccurrences(of: "CANCELLED|", with: "")
-                self.statusText = "Cancelled (\(stems) saved)"
+                self.statusText = "Cancelled & reverted"
+                self.lastFinishedSummary = "Reverted GarageBand state (\(stems) stem(s) saved before cancel)"
                 NSApplication.shared.activate(ignoringOtherApps: true)
             } else if line.hasPrefix("ERROR|") {
                 self.errorMessage = line.replacingOccurrences(of: "ERROR|", with: "")
-                self.statusText = "Stopped"
+                self.statusText = "Stopped & reverted"
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
         } onExit: { [weak self] _ in
@@ -210,33 +314,28 @@ final class ExporterViewModel: ObservableObject {
     func requestCancel() {
         guard isExporting else { return }
         if !isCancelling {
-            // Graceful cancel: signals AppleScript to finish cleanup & un-solo
+            // First press: graceful cancel + full state revert
             isCancelling = true
-            statusText = "Cancelling and restoring GarageBand state..."
+            statusText = "Cancelling and reverting GarageBand state..."
             FileManager.default.createFile(atPath: cancelFilePath, contents: nil)
         } else {
-            // Second press: force terminate immediately
+            // Second press: force-terminate process, then immediately run Recovery Mode
             activeProcess?.terminate()
+            activeProcess = nil
             isExporting = false
             isCancelling = false
-            statusText = "Stopped immediately"
             try? FileManager.default.removeItem(atPath: cancelFilePath)
-            NSApplication.shared.activate(ignoringOtherApps: true)
+            runRecoveryMode()
         }
     }
 
     private func setupShortcutMonitors() {
-        // Global hotkey: Control + Option + Command + . (Period, keyCode 47)
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if event.keyCode == 47 && flags.contains([.control, .option, .command]) {
-                Task { @MainActor in
-                    self?.requestCancel()
-                }
+        hotKeyManager = GlobalHotKeyManager { [weak self] in
+            Task { @MainActor in
+                self?.requestCancel()
             }
         }
 
-        // Local hotkeys when Stem Studio is focused: Cmd + . or Esc
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isCmdDot = (event.keyCode == 47 && flags.contains(.command))
@@ -311,6 +410,7 @@ final class ExporterViewModel: ObservableObject {
             errorMessage = "Could not launch osascript: \(error.localizedDescription)"
             isExporting = false
             isDetecting = false
+            isRecovering = false
         }
     }
 }
@@ -426,7 +526,7 @@ struct ContentView: View {
                 Spacer()
 
                 Button("Choose…") { vm.chooseFolder() }
-                    .disabled(vm.isExporting)
+                    .disabled(vm.isBusy)
                     .controlSize(.small)
             }
         }
@@ -455,7 +555,7 @@ struct ContentView: View {
                 Button(vm.isDetecting ? "Scanning…" : "Detect") {
                     vm.detectTracks()
                 }
-                .disabled(vm.isExporting || vm.isDetecting)
+                .disabled(vm.isBusy)
                 .controlSize(.small)
 
                 Stepper(value: $vm.trackCount, in: 1...64) {
@@ -463,7 +563,7 @@ struct ContentView: View {
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .frame(minWidth: 22, alignment: .trailing)
                 }
-                .disabled(vm.isExporting)
+                .disabled(vm.isBusy)
             }
 
             Divider().opacity(0.45)
@@ -479,7 +579,7 @@ struct ContentView: View {
             }
             .toggleStyle(.switch)
             .tint(StudioPalette.accentRose)
-            .disabled(vm.isExporting)
+            .disabled(vm.isBusy)
         }
         .padding(12)
         .background(StudioPalette.cardFill)
@@ -553,8 +653,9 @@ struct ContentView: View {
                 Text(summary)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(StudioPalette.accentLavender)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Cancel anytime: press ⌃⌥⌘. (global) or ⌘. in this window.")
+                Text("Global cancel: ⌃⌥⌘. or ⌃⌥Esc (press twice to force-stop & recover).")
                     .font(.system(size: 10.5))
                     .foregroundColor(StudioPalette.muted)
             }
@@ -568,7 +669,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-private var footerButtons: some View {
+    private var footerButtons: some View {
         HStack(spacing: 10) {
             if vm.isExporting {
                 Button {
@@ -576,8 +677,8 @@ private var footerButtons: some View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: vm.isCancelling ? "xmark.octagon.fill" : "stop.circle.fill")
-                        Text(vm.isCancelling ? "Force Stop" : "Cancel Export")
-                        Text("⌃⌥⌘.")
+                        Text(vm.isCancelling ? "Force Stop & Recover" : "Cancel Export")
+                        Text("⌃⌥Esc")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -593,14 +694,35 @@ private var footerButtons: some View {
                 }
                 .buttonStyle(.plain)
             } else {
+                Button {
+                    vm.runRecoveryMode()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.counterclockwise")
+                        Text(vm.isRecovering ? "Recovering…" : "Recover")
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(StudioPalette.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(StudioPalette.cardFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(StudioPalette.cardBorder, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isBusy)
+
                 if vm.lastFinishedSummary != nil && vm.destURL != nil {
                     Button {
                         vm.openOutputFolder()
                     } label: {
-                        Text("Open Folder")
+                        Image(systemName: "folder")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(StudioPalette.ink)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .background(StudioPalette.cardFill)
                             .overlay(
@@ -610,6 +732,7 @@ private var footerButtons: some View {
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .help("Open Output Folder")
                 }
 
                 Button {
@@ -634,7 +757,7 @@ private var footerButtons: some View {
                     .opacity(vm.destURL == nil ? 0.45 : 1.0)
                 }
                 .buttonStyle(.plain)
-                .disabled(vm.destURL == nil)
+                .disabled(vm.destURL == nil || vm.isBusy)
             }
         }
     }
