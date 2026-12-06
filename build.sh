@@ -51,7 +51,7 @@ ${ICON_PLIST}
 PLISTEOF
 
 swiftc -O -parse-as-library StemExporterApp.swift \
-  -framework SwiftUI -framework AppKit -framework ApplicationServices \
+  -framework SwiftUI -framework AppKit -framework ApplicationServices -framework Carbon \
   -o "$APP_DIR/Contents/MacOS/StemStudio"
 
 touch "$APP_DIR"
